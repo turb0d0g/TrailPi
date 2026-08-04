@@ -1,0 +1,810 @@
+//
+//  CameraStreamViewModel.swift
+//  SSHSwiftUIDemo
+//
+
+//
+//  CameraStreamViewModel.swift
+//  SSHSwiftUIDemo
+//
+
+import Foundation
+import AVFoundation
+import SwiftUI
+import UIKit
+import OSLog
+import Photos
+
+@MainActor
+final class CameraStreamViewModel: NSObject, ObservableObject {
+
+    // MARK: - Types
+
+    struct StatusMessage: Equatable {
+        enum Level {
+            case info
+            case success
+            case warning
+            case error
+        }
+
+        let text: String
+        let level: Level
+    }
+
+    enum Mode {
+        case photo
+        case video
+    }
+
+    private struct StopResponse: Decodable {
+        let ok: Bool
+        let file: String?
+        let url: String?
+        let error: String?
+    }
+
+    private enum ViewModelError: LocalizedError {
+        case noHLSCandidates
+        case jpegEncodingFailed
+        case invalidStopResponse(String)
+        case missingRecordingURL
+        case invalidRecordingURL(String)
+        case recordingDownloadHTTP(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .noHLSCandidates:
+                return "No HLS playlist endpoint is configured."
+            case .jpegEncodingFailed:
+                return "The captured image could not be encoded as JPEG."
+            case .invalidStopResponse(let detail):
+                return "The recording stop response was invalid: \(detail)"
+            case .missingRecordingURL:
+                return "The recording stop response did not include a file or URL."
+            case .invalidRecordingURL(let value):
+                return "The recording URL is invalid: \(value)"
+            case .recordingDownloadHTTP(let statusCode):
+                return "Recording download failed with HTTP \(statusCode)."
+            }
+        }
+    }
+
+    // MARK: - Public
+
+    let device: Device
+
+    /// Compatibility for existing UI/log call sites.
+    var host: String { device.host }
+
+    private var arcToken: ARCTracker.Token?
+
+    @Published private(set) var player: AVPlayer?
+    @Published private(set) var hlsURL: URL?
+    @Published private(set) var activeCGIURL: URL?
+
+    @Published var mode: Mode = .photo
+    @Published var isRecording = false
+    @Published var recordingElapsed: TimeInterval = 0
+    @Published var status: StatusMessage?
+
+    @Published private(set) var snapshotInFlight = false
+
+    // MARK: - Private state
+
+    private var itemStatusObserver: NSKeyValueObservation?
+    private var timeObserver: Any?
+
+    private var recordingStart: Date?
+    private var recordingTicker: Task<Void, Never>?
+    private var statusClearTask: Task<Void, Never>?
+
+    // Latest-wins tasks.
+    private var appearTask: Task<Void, Never>?
+    private var applyTask: Task<Void, Never>?
+    private var snapshotTask: Task<Void, Never>?
+    private var stopRecordTask: Task<Void, Never>?
+
+    private let appearGate = LatestOnlyGate()
+    private let applyGate = LatestOnlyGate()
+
+    private let backpressure = Backpressure.heavy
+    private let log = Logger(subsystem: "SSHSwiftUIDemo", category: "CameraStreamVM")
+
+    // MARK: - Init
+
+    init(device: Device) {
+        self.device = device
+        super.init()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.arcToken = await ARCTracker.shared.registerToken(
+                self,
+                note: String(reflecting: type(of: self)),
+                expectedLifetime: .transient
+            )
+        }
+
+        log.debug(
+            "[CameraStreamVM] init deviceID=\(device.id.uuidString, privacy: .public) lanHost=\(device.host, privacy: .public) webHost=\(device.webHost, privacy: .public)"
+        )
+    }
+
+    /// Compatibility initializer for older call sites. New code should pass the full Device.
+    convenience init(host: String) {
+        self.init(
+            device: Device(
+                name: host,
+                host: host,
+                port: 22,
+                username: "",
+                webHost: host,
+                webPort: 80,
+                webUsesHTTPS: false
+            )
+        )
+    }
+
+    deinit {
+        let token = arcToken
+        let device = device
+
+        print("[DEINIT] CameraStreamViewModel host=\(device.host)")
+        print("[CameraStreamVM] deinit -> cancel tasks + best-effort stop stream")
+
+        appearTask?.cancel()
+        applyTask?.cancel()
+        snapshotTask?.cancel()
+        stopRecordTask?.cancel()
+        recordingTicker?.cancel()
+        statusClearTask?.cancel()
+
+        if let token {
+            Task {
+                await ARCTracker.shared.unregister(token: token)
+            }
+        }
+
+        Task.detached {
+            do {
+                let result = try await CameraCGI.stopStream()
+                print("[CameraStreamVM][DEINIT] stopStream success endpoint=\(result.endpointURL.absoluteString)")
+            } catch {
+                print("[CameraStreamVM][DEINIT] stopStream failed error=\(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    func appear(config: CameraStreamConfig) async {
+        appearTask?.cancel()
+        appearTask = Task { [weak self] in
+            guard let self else { return }
+            await self.appearGate.runLatest("camera.appear") {
+                await self.appearLatest(config: config)
+            }
+        }
+        await appearTask?.value
+    }
+
+    private func appearLatest(config: CameraStreamConfig) async {
+        postStatus("Starting streamâ¦", level: .info, autoClear: 1.2)
+
+        do {
+            let command = try await CameraCGI.startStream()
+            activeCGIURL = command.endpointURL
+
+            let playlist = try await firstReadyHLSPlaylist(timeoutPerCandidate: 7.0)
+            try Task.checkCancellation()
+
+            hlsURL = playlist
+            resetPlayerPipeline(reason: "appearLatest.prepare")
+            preparePlayer(playlistURL: playlist, config: config)
+
+            log.info(
+                "[CameraStreamVM] stream ready cgi=\(command.endpointURL.absoluteString, privacy: .public) hls=\(playlist.absoluteString, privacy: .public) cfg=\(String(describing: config), privacy: .public)"
+            )
+        } catch is CancellationError {
+            log.debug("[CameraStreamVM] appear cancelled")
+        } catch {
+            postStatus("Stream start failed: \(error.localizedDescription)", level: .error, autoClear: 3.0)
+            log.error("[CameraStreamVM] appear failed error=\(String(describing: error), privacy: .public)")
+        }
+    }
+
+    func applyStreamConfig(_ config: CameraStreamConfig) async {
+        applyTask?.cancel()
+        applyTask = Task { [weak self] in
+            guard let self else { return }
+            await self.applyGate.runLatest("camera.applyConfig") {
+                await self.applyLatest(config)
+            }
+        }
+        await applyTask?.value
+    }
+
+    private func applyLatest(_ config: CameraStreamConfig) async {
+        log.info(
+            "[CameraStreamVM] applyStreamConfig prores=\(config.proRes) dyn=\(config.dynamicRange.rawValue, privacy: .public) res=\(config.resolution.rawValue, privacy: .public) fps=\(config.fps)"
+        )
+        postStatus("Restarting streamâ¦", level: .info, autoClear: 1.2)
+
+        do {
+            let command = try await CameraCGI.startStream()
+            activeCGIURL = command.endpointURL
+
+            let playlist = try await firstReadyHLSPlaylist(timeoutPerCandidate: 7.0)
+            try Task.checkCancellation()
+
+            hlsURL = playlist
+            resetPlayerPipeline(reason: "applyLatest.prepare")
+            preparePlayer(playlistURL: playlist, config: config)
+            postStatus("Stream restarted", level: .success, autoClear: 1.5)
+
+            log.info(
+                "[CameraStreamVM] apply succeeded cgi=\(command.endpointURL.absoluteString, privacy: .public) hls=\(playlist.absoluteString, privacy: .public)"
+            )
+        } catch is CancellationError {
+            log.debug("[CameraStreamVM] apply cancelled")
+        } catch {
+            postStatus("Apply failed: \(error.localizedDescription)", level: .error, autoClear: 2.8)
+            log.error("[CameraStreamVM] apply failed error=\(String(describing: error), privacy: .public)")
+        }
+    }
+
+    func disappear() {
+        appearTask?.cancel()
+        appearTask = nil
+
+        applyTask?.cancel()
+        applyTask = nil
+
+        snapshotTask?.cancel()
+        snapshotTask = nil
+
+        stopRecordTask?.cancel()
+        stopRecordTask = nil
+
+        recordingTicker?.cancel()
+        recordingTicker = nil
+
+        statusClearTask?.cancel()
+        statusClearTask = nil
+
+        isRecording = false
+        recordingStart = nil
+        recordingElapsed = 0
+        hlsURL = nil
+        activeCGIURL = nil
+
+        tearDownPlayerState(reason: "disappear")
+
+        let device = device
+        Task.detached {
+            do {
+                let result = try await CameraCGI.stopStream()
+                print("[CameraStreamVM][DISAPPEAR] stopStream success endpoint=\(result.endpointURL.absoluteString)")
+            } catch {
+                print("[CameraStreamVM][DISAPPEAR] stopStream failed error=\(error.localizedDescription)")
+            }
+        }
+    }
+
+    // MARK: - Actions
+
+    func setMode(_ newMode: Mode) {
+        mode = newMode
+        postStatus(newMode == .photo ? "Photo mode" : "Video mode", level: .info, autoClear: 1.4)
+    }
+
+    func shutter() {
+        switch mode {
+        case .photo:
+            takeSnapshot()
+        case .video:
+            isRecording ? stopRecording() : startRecording()
+        }
+    }
+
+    // MARK: - Snapshot
+
+    private func takeSnapshot() {
+        snapshotTask?.cancel()
+        snapshotTask = Task { [weak self] in
+            guard let self else { return }
+            await self.snapshotLatest()
+        }
+    }
+
+    private func snapshotLatest() async {
+        snapshotInFlight = true
+        defer { snapshotInFlight = false }
+
+        log.debug("[CameraStreamVM] snapshot start")
+
+        do {
+            let result = try await backpressure.withPermit("CameraStreamVM.snapshot") {
+                try await CameraCGI.snapshot(device: self.device)
+            }
+
+            activeCGIURL = result.endpointURL
+
+            let data = try await backpressure.withPermit("CameraStreamVM.snapshot.encode") {
+                guard let data = result.image.jpegData(compressionQuality: 0.95) else {
+                    throw ViewModelError.jpegEncodingFailed
+                }
+                return data
+            }
+
+            let filename = MediaSaver.uniqueImageFilename()
+            _ = try await MediaSaver.saveJPEGToDocumentsAndPhotos(data, filename: filename)
+
+            postStatus("Saved: \(filename)", level: .success, autoClear: 2.2)
+            log.info(
+                "[CameraStreamVM] snapshot saved filename=\(filename, privacy: .public) endpoint=\(result.endpointURL.absoluteString, privacy: .public) bytes=\(data.count, privacy: .public)"
+            )
+        } catch is CancellationError {
+            log.debug("[CameraStreamVM] snapshot cancelled (latest-wins)")
+        } catch {
+            postStatus("Snapshot failed: \(error.localizedDescription)", level: .error, autoClear: 2.8)
+            log.error("[CameraStreamVM] snapshot error=\(String(describing: error), privacy: .public)")
+        }
+    }
+
+    // MARK: - Recording
+
+    private func startRecording() {
+        Task { [weak self] in
+            guard let self else { return }
+
+            do {
+                let result = try await CameraCGI.startRecord(device: self.device)
+                self.activeCGIURL = result.endpointURL
+                self.isRecording = true
+                self.recordingStart = Date()
+                self.recordingElapsed = 0
+                self.postStatus("Recordingâ¦", level: .info, autoClear: nil)
+                self.startRecordingTicker()
+
+                self.log.info(
+                    "[CameraStreamVM] recording started endpoint=\(result.endpointURL.absoluteString, privacy: .public)"
+                )
+            } catch {
+                self.postStatus("Start recording failed: \(error.localizedDescription)", level: .error, autoClear: 3.0)
+                self.log.error("[CameraStreamVM] startRecord failed error=\(String(describing: error), privacy: .public)")
+            }
+        }
+    }
+
+    private func startRecordingTicker() {
+        recordingTicker?.cancel()
+        recordingTicker = Task { [weak self] in
+            guard let self else { return }
+
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return }
+
+                if let start = self.recordingStart {
+                    self.recordingElapsed = Date().timeIntervalSince(start)
+                }
+            }
+        }
+    }
+
+    private func stopRecording() {
+        stopRecordTask?.cancel()
+        stopRecordTask = Task { [weak self] in
+            guard let self else { return }
+            await self.stopRecordingLatest()
+        }
+    }
+
+    private func stopRecordingLatest() async {
+        do {
+            let total = recordingElapsed
+            postStatus("Finalizingâ¦", level: .info, autoClear: nil)
+
+            let recording = try await backpressure.withPermit("CameraStreamVM.stopOnServer") {
+                try await self.stopOnServerAndGetURL()
+            }
+
+            let stageID = String(UUID().uuidString.prefix(6))
+            log.debug(
+                "[CameraStreamVM] [\(stageID, privacy: .public)] download url=\(recording.url.absoluteString, privacy: .public)"
+            )
+
+            let request = try authenticatedRecordingRequest(url: recording.url)
+            let (tempURL, response) = try await backpressure.withPermit("CameraStreamVM.download") {
+                try await URLSession.shared.download(for: request)
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw URLError(.badServerResponse)
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw ViewModelError.recordingDownloadHTTP(http.statusCode)
+            }
+
+            let finalName = recording.filename ?? recording.url.lastPathComponent
+            let stageURL = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent(finalName, isDirectory: false)
+
+            try? FileManager.default.removeItem(at: stageURL)
+            try FileManager.default.moveItem(at: tempURL, to: stageURL)
+
+            log.info(
+                "[CameraStreamVM] [\(stageID, privacy: .public)] download complete path=\(stageURL.path, privacy: .public)"
+            )
+
+            _ = try await backpressure.withPermit("CameraStreamVM.saveVideo") {
+                try await MediaSaver.saveVideoFileToDocumentsAndPhotos(from: stageURL, filename: finalName)
+            }
+
+            finishRecordingState()
+            postStatus("Recording saved: \(finalName) (\(format(total)))", level: .success, autoClear: 2.6)
+            log.info(
+                "[CameraStreamVM] recording saved filename=\(finalName, privacy: .public) duration=\(total, privacy: .public)"
+            )
+        } catch is CancellationError {
+            log.debug("[CameraStreamVM] stopRecording cancelled (latest-wins)")
+        } catch {
+            finishRecordingState()
+            postStatus("Stop/save failed: \(error.localizedDescription)", level: .error, autoClear: 3.0)
+            log.error("[CameraStreamVM] stopRecording error=\(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func finishRecordingState() {
+        isRecording = false
+        recordingTicker?.cancel()
+        recordingTicker = nil
+        recordingStart = nil
+        recordingElapsed = 0
+    }
+
+    private func stopOnServerAndGetURL() async throws -> (url: URL, filename: String?) {
+        let result = try await CameraCGI.stopRecord(device: device, timeout: 30)
+        activeCGIURL = result.endpointURL
+
+        let data = Data(result.responseBody.utf8)
+        let parsed = try parseStopResponse(data)
+
+        guard parsed.ok else {
+            throw ViewModelError.invalidStopResponse(parsed.error ?? "stop failed")
+        }
+
+        let origin = try originURL(for: result.endpointURL)
+
+        if let rawURL = parsed.url?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty {
+            let resolved = try resolveRecordingURL(rawURL, relativeTo: origin)
+            return (resolved, resolved.lastPathComponent.isEmpty ? nil : resolved.lastPathComponent)
+        }
+
+        if let file = parsed.file?.trimmingCharacters(in: .whitespacesAndNewlines), !file.isEmpty {
+            let encoded = file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file
+            guard let url = URL(string: "hls/recordings/\(encoded)", relativeTo: origin)?.absoluteURL else {
+                throw ViewModelError.invalidRecordingURL(file)
+            }
+            return (url, file)
+        }
+
+        throw ViewModelError.missingRecordingURL
+    }
+
+    private func originURL(for endpoint: URL) throws -> URL {
+        guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw ViewModelError.invalidRecordingURL(endpoint.absoluteString)
+        }
+
+        components.path = "/"
+        components.query = nil
+        components.fragment = nil
+
+        guard let origin = components.url else {
+            throw ViewModelError.invalidRecordingURL(endpoint.absoluteString)
+        }
+        return origin
+    }
+
+    private func resolveRecordingURL(_ rawValue: String, relativeTo origin: URL) throws -> URL {
+        if let absolute = URL(string: rawValue), absolute.scheme != nil {
+            return absolute
+        }
+
+        guard let relative = URL(string: rawValue, relativeTo: origin)?.absoluteURL else {
+            throw ViewModelError.invalidRecordingURL(rawValue)
+        }
+        return relative
+    }
+
+    private func authenticatedRecordingRequest(url: URL) throws -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 60
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        if let host = url.host?.lowercased(), !host.isEmpty {
+            let account = KeychainService.piSecretAccount(forHost: host)
+            if let secret = try KeychainService.password(account: account), !secret.isEmpty {
+                request.setValue(secret, forHTTPHeaderField: "X-Pi-Secret")
+                log.debug(
+                    "[CameraStreamVM][DOWNLOAD-AUTH] host=\(host, privacy: .public) account=\(account, privacy: .public) headerApplied=true secretLength=\(secret.utf8.count)"
+                )
+            } else {
+                log.debug(
+                    "[CameraStreamVM][DOWNLOAD-AUTH] host=\(host, privacy: .public) account=\(account, privacy: .public) headerApplied=false"
+                )
+            }
+        }
+
+        return request
+    }
+
+    private func parseStopResponse(_ data: Data) throws -> StopResponse {
+        if let decoded = try? JSONDecoder().decode(StopResponse.self, from: data) {
+            return decoded
+        }
+
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ViewModelError.invalidStopResponse("non-UTF-8 response")
+        }
+
+        print("[CameraStreamVM][STOP] raw body:\n\(text)")
+
+        func capture(_ pattern: String, in source: String) -> String? {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern,
+                options: [.dotMatchesLineSeparators]
+            ) else {
+                return nil
+            }
+
+            let nsSource = source as NSString
+            guard let match = regex.firstMatch(
+                in: source,
+                range: NSRange(location: 0, length: nsSource.length)
+            ), match.numberOfRanges >= 2 else {
+                return nil
+            }
+
+            var value = nsSource.substring(with: match.range(at: 1))
+            if value.hasPrefix("\"") && value.hasSuffix("\"") && value.count >= 2 {
+                value.removeFirst()
+                value.removeLast()
+            }
+            return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let filePattern = #"\"file\"\s*:\s*(\"[^\"]+\"|[^,\}\s]+)"#
+        let urlPattern = #"\"url\"\s*:\s*(\"[^\"]+\"|[^,\}\s]+)"#
+        let errorPattern = #"\"error\"\s*:\s*(\"[^\"]+\"|[^,\}\s]+)"#
+
+        let file = capture(filePattern, in: text)
+        let url = capture(urlPattern, in: text)
+        let error = capture(errorPattern, in: text)
+
+        if file != nil || url != nil {
+            return StopResponse(ok: true, file: file, url: url, error: error)
+        }
+
+        throw ViewModelError.invalidStopResponse(String(text.prefix(240)))
+    }
+
+    // MARK: - Player
+
+    private func preparePlayer(playlistURL: URL, config: CameraStreamConfig) {
+        let item = AVPlayerItem(url: playlistURL)
+        let newPlayer = AVPlayer(playerItem: item)
+        newPlayer.automaticallyWaitsToMinimizeStalling = false
+
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            guard let self else { return }
+
+            Task { @MainActor in
+                switch item.status {
+                case .readyToPlay:
+                    self.log.info("[CameraStreamVM] ready -> play()")
+                    self.player?.play()
+                    self.postStatus("HLS online", level: .success, autoClear: 2.0)
+
+                case .failed:
+                    let message = item.error?.localizedDescription ?? "Unknown AV error"
+                    self.log.error("[CameraStreamVM] item failed message=\(message, privacy: .public)")
+                    self.postStatus("Playback failed: \(message)", level: .error, autoClear: 3.0)
+
+                case .unknown:
+                    self.log.debug("[CameraStreamVM] item status unknown")
+
+                @unknown default:
+                    self.log.debug("[CameraStreamVM] item status unknown default")
+                }
+            }
+        }
+
+        let interval = CMTime(seconds: 1.0, preferredTimescale: 600)
+        timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            if self.isRecording, let start = self.recordingStart {
+                self.recordingElapsed = Date().timeIntervalSince(start)
+            }
+        }
+
+        player = newPlayer
+        log.info(
+            "[CameraStreamVM] player prepared url=\(playlistURL.absoluteString, privacy: .public) cfg=\(String(describing: config), privacy: .public)"
+        )
+    }
+
+    private func resetPlayerPipeline(reason: String) {
+        tearDownPlayerState(reason: reason)
+        log.info("[CameraStreamVM] resetPlayerPipeline reason=\(reason, privacy: .public)")
+    }
+
+    private func tearDownPlayerState(reason: String) {
+        if let player {
+            player.pause()
+
+            if let token = timeObserver {
+                player.removeTimeObserver(token)
+                timeObserver = nil
+            }
+
+            player.replaceCurrentItem(with: nil)
+        }
+
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
+        player = nil
+
+        log.info("[CameraStreamVM] tearDownPlayerState reason=\(reason, privacy: .public)")
+    }
+
+    // MARK: - Status
+
+    private func postStatus(
+        _ text: String,
+        level: StatusMessage.Level,
+        autoClear seconds: TimeInterval?
+    ) {
+        status = StatusMessage(text: text, level: level)
+        statusClearTask?.cancel()
+
+        guard let seconds else {
+            statusClearTask = nil
+            return
+        }
+
+        statusClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.status = nil
+        }
+    }
+
+    private func format(_ time: TimeInterval) -> String {
+        let total = Int(time)
+        let minutes = (total % 3_600) / 60
+        let seconds = total % 60
+        return String(format: "%02d:%02d", minutes, seconds)
+    }
+
+    // MARK: - HLS readiness / failover
+
+    private func firstReadyHLSPlaylist(timeoutPerCandidate: TimeInterval) async throws -> URL {
+        let candidates = CameraCGI.candidateHLSURLs(for: device)
+        guard !candidates.isEmpty else {
+            throw ViewModelError.noHLSCandidates
+        }
+
+        var failures: [String] = []
+
+        for candidate in candidates {
+            do {
+                log.debug(
+                    "[CameraStreamVM][HLS] candidate begin url=\(candidate.absoluteString, privacy: .public)"
+                )
+                try await waitForHLSPlaylist(candidate, timeout: timeoutPerCandidate)
+                log.info(
+                    "[CameraStreamVM][HLS] candidate selected url=\(candidate.absoluteString, privacy: .public)"
+                )
+                return candidate
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let failure = "\(candidate.host ?? candidate.absoluteString): \(error.localizedDescription)"
+                failures.append(failure)
+                log.error(
+                    "[CameraStreamVM][HLS] candidate failed url=\(candidate.absoluteString, privacy: .public) error=\(String(describing: error), privacy: .public)"
+                )
+            }
+        }
+
+        throw CameraCGIError.allEndpointsFailed(
+            operation: "HLS playlist readiness",
+            failures: failures
+        )
+    }
+
+    private func waitForHLSPlaylist(_ url: URL, timeout: TimeInterval) async throws {
+        let start = Date()
+        var attempt = 0
+        let delays: [Double] = [0.15, 0.25, 0.40, 0.60, 0.90, 1.20, 1.50]
+
+        while Date().timeIntervalSince(start) < timeout {
+            try Task.checkCancellation()
+            attempt += 1
+
+            if await playlistIsReachable(url) {
+                log.debug(
+                    "[CameraStreamVM] playlist ready attempt=\(attempt) url=\(url.absoluteString, privacy: .public)"
+                )
+                return
+            }
+
+            let delay = delays[min(attempt - 1, delays.count - 1)]
+            log.debug(
+                "[CameraStreamVM] playlist not ready attempt=\(attempt) sleep=\(delay, privacy: .public)s url=\(url.absoluteString, privacy: .public)"
+            )
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+
+        throw URLError(.timedOut)
+    }
+
+    private func playlistIsReachable(_ url: URL) async -> Bool {
+        // Some Apache/CDN configurations reject HEAD even though GET works.
+        // Probe with a normal GET and accept only a non-empty 2xx playlist.
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 2.5
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.setValue(
+            "application/vnd.apple.mpegurl, application/x-mpegURL, */*",
+            forHTTPHeaderField: "Accept"
+        )
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return false }
+            return (200...299).contains(http.statusCode) && !data.isEmpty
+        } catch {
+            return false
+        }
+    }
+}
+
+// MARK: - LatestOnlyGate
+
+public actor LatestOnlyGate {
+    private let log = Logger(subsystem: "com.SSHSwiftUIDemo", category: "Backpressure")
+    private var running = false
+    private var pending = false
+
+    public init() {}
+
+    public func runLatest(
+        _ tag: String,
+        _ work: @Sendable () async -> Void
+    ) async {
+        if running {
+            pending = true
+            log.debug("[Latest] tag=\(tag, privacy: .public) -> marked pending")
+            return
+        }
+
+        running = true
+        defer { running = false }
+
+        repeat {
+            pending = false
+            log.debug("[Latest] tag=\(tag, privacy: .public) -> run")
+            await work()
+        } while pending
+
+        log.debug("[Latest] tag=\(tag, privacy: .public) -> idle")
+    }
+}
